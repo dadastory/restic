@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/restic/restic/internal/archiver"
@@ -25,6 +26,7 @@ import (
 	"github.com/restic/restic/internal/dump"
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/repository"
+	"github.com/restic/restic/internal/repository/crypto"
 	"github.com/restic/restic/internal/restic"
 	"github.com/restic/restic/internal/restorer"
 )
@@ -32,12 +34,16 @@ import (
 const (
 	maxRepositoryKeys           = 20
 	integrityLockRetryTimeout   = 2 * time.Minute
+	sharedLockRetryTimeout      = 2 * time.Second
 	MaxCopyVerifyBatchItems     = 16
 	MaxReaderSnapshotBatchItems = 128
 	MaxReaderSnapshotBatchBytes = int64(4 << 30)
 	MaxRestoreBatchItems        = 128
 	MaxRestoreBatchBytes        = int64(4 << 30)
 )
+
+// ErrRepositoryBusy signals native lock contention without disclosing lock metadata.
+var ErrRepositoryBusy = errors.New("resticstore repository busy")
 
 var ErrRestoreBatchItemUnavailable = errors.New("restore batch item unavailable")
 
@@ -804,23 +810,42 @@ func (s *Store) Restore(ctx context.Context, request RestoreRequest) error {
 	if err := repo.LoadIndex(lockedCtx, restic.NoopTerminalCounterFactory); err != nil {
 		return s.operationError("load repository index", err)
 	}
-	snapshot, err := data.LoadSnapshot(ctx, repo, snapshotID)
-	if err != nil {
-		return s.operationError("load snapshot", err)
-	}
-	if snapshot.Tree == nil {
-		return fmt.Errorf("restore snapshot has no tree")
-	}
-	// A drive restore must not require privileged ownership changes in a
-	// rootless API container; the destination is owned by the API service.
-	restorer := restorer.NewRestorer(repo, snapshot, restorer.Options{
-		Overwrite:     restorer.OverwriteAlways,
-		SkipOwnership: true,
-	})
-	if _, err := restorer.RestoreTo(lockedCtx, request.DestinationPath); err != nil {
+	if err := restoreSnapshot(lockedCtx, repo, snapshotID, request.DestinationPath); err != nil {
+		var integrity *IntegrityError
+		if errors.As(err, &integrity) {
+			return integrity
+		}
 		return s.operationError("restore snapshot", err)
 	}
 	return nil
+}
+
+// Capture authenticated data failures before secondary restore errors (for
+// example, applying attributes to an incomplete file) can hide the cause.
+// This is deliberately scoped to the selected snapshot after key lookup.
+func restoreSnapshot(ctx context.Context, repo *repository.Repository, id restic.ID, destination string) error {
+	snapshot, err := data.LoadSnapshot(ctx, repo, id)
+	var corrupt atomic.Bool
+	if err == nil {
+		if snapshot.Tree == nil {
+			return fmt.Errorf("restore snapshot has no tree")
+		}
+		restore := restorer.NewRestorer(repo, snapshot, restorer.Options{Overwrite: restorer.OverwriteAlways, SkipOwnership: true})
+		restore.Error = func(_ string, err error) error {
+			if errors.Is(err, crypto.ErrUnauthenticated) || errors.Is(err, restic.ErrInvalidData) {
+				corrupt.Store(true)
+			}
+			return err
+		}
+		_, err = restore.RestoreTo(ctx, destination)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if corrupt.Load() || errors.Is(err, crypto.ErrUnauthenticated) || errors.Is(err, restic.ErrInvalidData) {
+		return newIntegrityError(IntegrityCodeCorrupt, false, true)
+	}
+	return err
 }
 
 // RestoreSnapshotsBatch restores independent snapshots while sharing one
@@ -881,16 +906,12 @@ func (s *Store) RestoreSnapshotsBatch(ctx context.Context, request RestoreBatchR
 			_ = os.RemoveAll(item.DestinationPath)
 			continue
 		}
-		snapshot, err := data.LoadSnapshot(lockedCtx, repo, ids[index])
-		if err == nil && snapshot.Tree == nil {
-			err = fmt.Errorf("restore snapshot has no tree")
-		}
-		if err == nil {
-			restore := restorer.NewRestorer(repo, snapshot, restorer.Options{Overwrite: restorer.OverwriteAlways, SkipOwnership: true})
-			_, err = restore.RestoreTo(lockedCtx, item.DestinationPath)
-		}
-		if err != nil {
+		if err := restoreSnapshot(lockedCtx, repo, ids[index], item.DestinationPath); err != nil {
 			result.Items[index].Err = ErrRestoreBatchItemUnavailable
+			var integrity *IntegrityError
+			if errors.As(err, &integrity) {
+				result.Items[index].Err = integrity
+			}
 			_ = os.RemoveAll(item.DestinationPath)
 		}
 	}
@@ -1306,7 +1327,7 @@ func (s *Store) ForgetPrune(ctx context.Context, request RetentionRequest) (Rete
 	}
 	// Interrupted writes and a previous forget attempt can leave unused packs
 	// even when this attempt has no snapshots to remove.
-	if err := s.prune(lockedCtx, repo); err != nil {
+	if err := s.prune(lockedCtx, repo, findUsedBlobs); err != nil {
 		return RetentionResult{}, err
 	}
 	return result, lockedCtx.Err()
@@ -1342,6 +1363,16 @@ func (s *Store) Stats(ctx context.Context) (StatsResult, error) {
 // packs, snapshots, trees, and every encrypted data blob. Callers are expected
 // to bound this deliberately expensive operation with a context deadline.
 func (s *Store) Check(ctx context.Context) error {
+	return s.CheckSubset(ctx, 1, 1)
+}
+
+// CheckSubset checks all metadata and reads one deterministic group of pack
+// bodies, using the same one-based buckets as restic check --read-data-subset.
+// Only 1/1 supplies complete data verification for recovery.
+func (s *Store) CheckSubset(ctx context.Context, group, total uint) error {
+	if group == 0 || group > total || total > 256 {
+		return errors.New("invalid integrity check subset")
+	}
 	repo, lockedCtx, unlock, err := s.openLockedRepositoryForIntegrity(ctx)
 	if err != nil {
 		return classifyIntegrityCheckError(ctx, err, IntegrityCodeOpenUnavailable)
@@ -1386,7 +1417,16 @@ func (s *Store) Check(ctx context.Context) error {
 	}
 	dataErrors := make(chan error)
 	go check.ReadPacks(lockedCtx, func(packs map[restic.ID]int64) map[restic.ID]int64 {
-		return packs
+		if total == 1 {
+			return packs
+		}
+		selected := make(map[restic.ID]int64, len(packs)/int(total))
+		for id, size := range packs {
+			if uint(id[0])%total == group-1 {
+				selected[id] = size
+			}
+		}
+		return selected
 	}, restic.NewNoopPrinter(), dataErrors)
 	var firstDataError error
 	for checkErr := range dataErrors {
@@ -1569,7 +1609,7 @@ func (s *Store) openLockedRepositoryWithConnections(ctx context.Context, exclusi
 	return repo, lockedCtx, unlock, nil
 }
 
-func lockRepository(ctx context.Context, repo *repository.Repository, exclusive bool, retryLock time.Duration) (func(), context.Context, error) {
+func lockRepository(ctx context.Context, repo *repository.Repository, exclusive bool, exclusiveRetry time.Duration) (func(), context.Context, error) {
 	unlock, lockedCtx, err := repository.LockRepo(ctx, repo, exclusive, 0, func(string) {}, func(string, ...interface{}) {})
 	if !repository.IsAlreadyLocked(err) {
 		return unlock, lockedCtx, err
@@ -1578,6 +1618,12 @@ func lockRepository(ctx context.Context, repo *repository.Repository, exclusive 
 	// detection may remove it; live readers and appenders remain protected.
 	if _, err := repository.RemoveStaleLocks(ctx, repo); err != nil {
 		return nil, ctx, err
+	}
+	// Wait only for foreground access, before any caller-owned stream is read.
+	// Cleanup retains a zero retry budget, and integrity has its own policy.
+	retryLock := sharedLockRetryTimeout
+	if exclusive {
+		retryLock = exclusiveRetry
 	}
 	return repository.LockRepo(ctx, repo, exclusive, retryLock, func(string) {}, func(string, ...interface{}) {})
 }
@@ -1605,6 +1651,9 @@ func (s *Store) operationError(operation string, err error) error {
 }
 
 func operationErrorForStores(operation string, err error, stores ...*Store) error {
+	if repository.IsAlreadyLocked(err) || errors.Is(err, ErrRepositoryBusy) {
+		return ErrRepositoryBusy
+	}
 	message := err.Error()
 	for _, store := range stores {
 		if store == nil {
@@ -1748,16 +1797,14 @@ func copySnapshotTree(ctx context.Context, source *repository.Repository, destin
 	return repository.CopyBlobs(ctx, source, destination, uploader, packs, copyBlobs, restic.NoopCounter, func(string, ...interface{}) {})
 }
 
-func (s *Store) prune(ctx context.Context, repo *repository.Repository) error {
+func (s *Store) prune(ctx context.Context, repo *repository.Repository, collect func(context.Context, restic.Repository, restic.FindBlobSet) error) error {
 	if err := repo.LoadIndex(ctx, restic.NoopTerminalCounterFactory); err != nil {
 		return s.operationError("load repository index for prune", err)
 	}
 	plan, err := repository.PlanPrune(ctx, repository.PruneOptions{
 		MaxUnusedBytes: func(uint64) uint64 { return 0 },
 		MaxRepackBytes: math.MaxUint64,
-	}, repo, func(ctx context.Context, repository restic.Repository, usedBlobs restic.FindBlobSet) error {
-		return findUsedBlobs(ctx, repository, usedBlobs)
-	}, restic.NewNoopPrinter())
+	}, repo, collect, restic.NewNoopPrinter())
 	if err != nil {
 		return s.operationError("plan repository prune", err)
 	}

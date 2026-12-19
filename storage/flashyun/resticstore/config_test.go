@@ -223,12 +223,44 @@ func TestStoreCheckReadsAndRejectsCorruptPackData(t *testing.T) {
 	if err := store.Initialize(ctx); err != nil {
 		t.Fatalf("Initialize() error = %v", err)
 	}
-	if _, err := store.Snapshot(ctx, SnapshotRequest{SourcePath: sourcePath, Hostname: "flashyun-corruption-test"}); err != nil {
+	snapshot, err := store.Snapshot(ctx, SnapshotRequest{SourcePath: sourcePath, Hostname: "flashyun-corruption-test"})
+	if err != nil {
 		t.Fatalf("Snapshot() error = %v", err)
 	}
 	packPath := repositoryDataPack(t, ctx, store, repositoryPath)
 	corruptRepositoryPack(t, packPath)
+	assertCorrupt := func(err error) {
+		t.Helper()
+		failure := new(IntegrityError)
+		if !errors.As(err, &failure) || !failure.CorruptionVerified() {
+			t.Errorf("restore failed to surface verified corruption: %T %v", err, err)
+		}
+	}
+	assertCorrupt(store.Restore(ctx, RestoreRequest{SnapshotID: snapshot.ID, DestinationPath: t.TempDir()}))
+	batch, err := store.RestoreSnapshotsBatch(ctx, RestoreBatchRequest{Items: []RestoreBatchItem{{SnapshotID: snapshot.ID, DestinationPath: t.TempDir(), ExpectedSize: int64(len(payload))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCorrupt(batch.Items[0].Err)
 
+	packID, err := restic.ParseID(filepath.Base(packPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := uint(packID[0])%3 + 1
+	if err := store.CheckSubset(ctx, group%3+1, 3); err != nil {
+		t.Fatalf("unrelated subset read damaged data pack: %v", err)
+	}
+	if err := store.CheckSubset(ctx, group, 3); err == nil {
+		t.Fatal("subset containing damaged data pack passed")
+	} else if failure := new(IntegrityError); !errors.As(err, &failure) || !failure.CorruptionVerified() {
+		t.Fatalf("CheckSubset() corruption classification = %#v", err)
+	}
+	for _, invalid := range [][2]uint{{0, 1}, {1, 0}, {4, 3}, {2, 257}} {
+		if err := store.CheckSubset(ctx, invalid[0], invalid[1]); err == nil {
+			t.Fatalf("CheckSubset accepted %v", invalid)
+		}
+	}
 	if err := store.Check(ctx); err == nil {
 		t.Fatal("Check() accepted physically corrupted pack data")
 	} else if failure := new(IntegrityError); !errors.As(err, &failure) || failure.IntegrityCode() != IntegrityCodeCorrupt || !failure.CorruptionVerified() || failure.IntegrityRetryable() {

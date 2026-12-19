@@ -464,67 +464,94 @@ func (s *Store) FinalizeUpload(ctx context.Context, request UploadFinalizeReques
 	return result, nil
 }
 
+// UploadCleanupRequest selects roots of one fenced upload in this repository.
+// ProtectedSnapshotIDs protects final snapshots across this repository batch.
+type UploadCleanupRequest struct {
+	UploadID             string
+	Checkpoints          bool
+	Finals               bool
+	ProtectedSnapshotIDs []string
+}
+
 // CleanupUpload removes this upload's checkpoint roots only, including candidates
 // left by failed commits. The caller must first fence all writers/finalization.
-// Native exclusive prune retains every blob reachable from any surviving root.
 func (s *Store) CleanupUpload(ctx context.Context, uploadID string) error {
-	return s.cleanupUploadRoots(ctx, uploadID, false, nil)
+	return s.CleanupUploads(ctx, []UploadCleanupRequest{{UploadID: uploadID, Checkpoints: true}})
 }
 
 // DiscardUploadFinals reclaims unpublished native finalization/copy effects.
 // The domain caller must fence finalization and supply every catalog-referenced
 // snapshot in this repository. Absence of a publication event is not a fence.
 func (s *Store) DiscardUploadFinals(ctx context.Context, uploadID string, protectedSnapshotIDs []string) error {
-	protected := restic.NewIDSet()
-	for _, value := range protectedSnapshotIDs {
-		id, err := restic.ParseID(value)
+	return s.CleanupUploads(ctx, []UploadCleanupRequest{{UploadID: uploadID, Finals: true, ProtectedSnapshotIDs: protectedSnapshotIDs}})
+}
+
+// CleanupUploads retires a bounded group of fenced uploads in one exclusive
+// operation. Callers must supply each upload once and protect its published
+// finals. A retry still prunes if an earlier attempt already removed the roots.
+func (s *Store) CleanupUploads(ctx context.Context, requests []UploadCleanupRequest) error {
+	if len(requests) == 0 {
+		return fmt.Errorf("empty upload cleanup request")
+	}
+	checkpoints := make(map[string]bool, len(requests))
+	finals := make(map[string]bool, len(requests))
+	protected := make(map[string]bool)
+	for _, request := range requests {
+		owner, err := uploadOwnerTag(request.UploadID)
 		if err != nil {
 			return err
 		}
-		protected.Insert(id)
+		if _, duplicate := checkpoints[owner]; duplicate || (!request.Checkpoints && !request.Finals) {
+			return fmt.Errorf("invalid upload cleanup request")
+		}
+		checkpoints[owner] = request.Checkpoints
+		if request.Finals {
+			finals[uploadFinalTag(owner)] = true
+		}
+		for _, value := range request.ProtectedSnapshotIDs {
+			value = strings.ToLower(value)
+			if protected[value] {
+				continue
+			}
+			if _, err := restic.ParseID(value); err != nil {
+				return fmt.Errorf("protected snapshot ID is invalid")
+			}
+			protected[value] = true
+		}
 	}
-	return s.cleanupUploadRoots(ctx, uploadID, true, protected)
-}
 
-func (s *Store) cleanupUploadRoots(ctx context.Context, uploadID string, finals bool, protected restic.IDSet) error {
-	ownerTag, err := uploadOwnerTag(uploadID)
+	repo, lockedCtx, unlock, err := s.openLockedRepository(ctx, true)
 	if err != nil {
 		return err
 	}
-	repo, err := s.openRepository(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = repo.Close() }()
-	// A process can exit after committing a checkpoint but before removing its
-	// shared lock. Delegate stale/dead-process detection to Restic itself so
-	// repeated durable cleanup can converge; never force-remove active locks.
-	if _, err := repository.RemoveStaleLocks(ctx, repo); err != nil {
-		return s.operationError("remove stale upload repository locks", err)
-	}
-	unlock, lockedCtx, err := repository.LockRepo(ctx, repo, true, 0, func(string) {}, func(string, ...interface{}) {})
-	if err != nil {
-		return s.operationError("lock upload repository for cleanup", err)
-	}
-	defer unlock()
+	defer func() { unlock(); _ = repo.Close() }()
+	// Under this exclusive lock the same snapshot scan can identify both
+	// roots to forget and trees that must remain reachable during prune.
 	remove := restic.NewIDSet()
+	var retained restic.IDs
 	if err := data.ForAllSnapshots(lockedCtx, repo, repo, nil, func(id restic.ID, snapshot *data.Snapshot, err error) error {
 		if err != nil {
 			return err
 		}
-		owned := snapshot.HasTags([]string{uploadCheckpointTag, ownerTag})
-		if finals {
-			owned = snapshot.HasTags([]string{uploadFinalTag(ownerTag)})
+		for _, tag := range snapshot.Tags {
+			checkpoint := checkpoints[tag] && snapshot.HasTags([]string{uploadCheckpointTag})
+			if checkpoint || (finals[tag] && !protected[id.String()]) {
+				remove.Insert(id)
+				return nil
+			}
 		}
-		if owned && !protected.Has(id) {
-			remove.Insert(id)
+		if snapshot.Tree == nil {
+			return fmt.Errorf("snapshot has no tree")
 		}
+		retained = append(retained, *snapshot.Tree)
 		return nil
 	}); err != nil {
-		return s.operationError("list upload checkpoints", err)
+		return s.operationError("list upload roots", err)
 	}
 	if err := restic.ParallelRemove(lockedCtx, repo, remove, restic.WriteableSnapshotFile, nil, restic.NoopCounter); err != nil {
-		return s.operationError("remove upload checkpoints", err)
+		return s.operationError("remove upload roots", err)
 	}
-	return s.prune(lockedCtx, repo)
+	return s.prune(lockedCtx, repo, func(ctx context.Context, repo restic.Repository, used restic.FindBlobSet) error {
+		return data.FindUsedBlobs(ctx, repo, retained, used, restic.NoopCounter)
+	})
 }

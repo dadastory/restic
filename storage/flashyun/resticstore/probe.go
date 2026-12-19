@@ -7,6 +7,22 @@ import (
 	"github.com/restic/restic/internal/backend/rclonefs"
 )
 
+var (
+	ErrProbeChecksumMismatch   = rclonefs.ErrProbeChecksumMismatch
+	ErrProbeDeleteNotConfirmed = rclonefs.ErrProbeDeleteNotConfirmed
+)
+
+// ProbeProviderConnectivity performs a read-only metadata request under
+// the probe-specific prefix and never returns any directory entries.
+func ProbeProviderConnectivity(ctx context.Context, provider *RepositoryProvider) error {
+	if provider == nil {
+		return ErrInvalidProvider
+	}
+	return rclonefs.ProbeConnectivity(ctx, rclonefs.ProviderSnapshot{
+		Backend: provider.Backend, Root: provider.Root, Options: provider.Options,
+	})
+}
+
 type ProviderProbeStage struct {
 	Code      string
 	Duration  time.Duration
