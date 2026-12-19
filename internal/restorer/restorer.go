@@ -163,18 +163,42 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 	tree, err := data.LoadTree(ctx, res.repo, treeID)
 	if err != nil {
 		debug.Log("error loading tree %v: %v", treeID, err)
+		// the expected directory content is unknown, force disable deletion
+		// to avoid removing existing files
+		res.opts.Delete = false
 		return nil, hasRestored, res.sanitizeError(location, err)
 	}
 
 	if res.opts.Delete {
 		filenames = make([]string, 0)
 	}
+
+	// Track the previous node name to enforce the ordering invariant that
+	// tree writers guarantee: names must be strictly increasing. Trees
+	// with duplicate or out-of-order names must be rejected, otherwise a
+	// symlink and a directory sharing a name could make restore write
+	// through the symlink to files outside the restore target.
+	lastName := ""
 	for item := range tree {
 		if item.Error != nil {
 			debug.Log("error iterating tree %v: %v", treeID, item.Error)
+			// the expected directory content is incomplete, force disable deletion
+			// to avoid removing existing files
+			res.opts.Delete = false
 			return nil, hasRestored, res.sanitizeError(location, item.Error)
 		}
 		node := item.Node
+
+		if node.Name <= lastName {
+			err := fmt.Errorf("node %q, last %q in tree %v: %w", node.Name, lastName, treeID, data.ErrTreeNotOrdered)
+			err = res.sanitizeError(location, err)
+			if err != nil {
+				return nil, hasRestored, err
+			}
+			continue
+		}
+		lastName = node.Name
+
 		if ctx.Err() != nil {
 			return nil, hasRestored, ctx.Err()
 		}
@@ -777,5 +801,12 @@ func (res *Restorer) verifyFile(ctx context.Context, target string, node *data.N
 		offset += int64(length)
 	}
 
-	return &fileState{matches, sizeMatches}, buf, nil
+	state := &fileState{matches, sizeMatches}
+	if state.NeedsRestore() && fs.ExtendedStat(fi).Links > 1 {
+		// createFile replaces files with multiple hard links by an empty file,
+		// so none of the existing blobs can be reused
+		state.blobMatches = make([]bool, len(node.Content))
+	}
+
+	return state, buf, nil
 }
